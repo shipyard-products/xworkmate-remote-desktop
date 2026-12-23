@@ -242,3 +242,10 @@ The server currently uses X11 (`ximagesrc`/`x11grab`) and `xdotool`. Long term,
 platform backends will move behind capture and input interfaces so the server
 can add PipeWire/portal capture and libei input while `xworkmate-bridge` becomes
 fully independent of X11.
+
+## License
+
+`Apache-2.0 AND LicenseRef-MITNC-1.0`
+
+- Primary license: [Apache-2.0](LICENSE)
+- Supplemental addendum: [LICENSE-MITNC-1.0](LICENSE-MITNC-1.0) (NO CLAUDE License / `MITNC-1.0`, referencing <https://github.com/the-shop/mitnc>; applies to Shipyard Products original works and modifications only while preserving upstream/third-party notices).
