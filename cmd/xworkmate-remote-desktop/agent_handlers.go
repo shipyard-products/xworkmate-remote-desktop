@@ -24,18 +24,21 @@ func (s *Server) handleOAuthProviders(w http.ResponseWriter, r *http.Request) {
 
 // handleAuthMe returns current account profile conforming to DSH Remote spec
 func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
-	id, _, _ := s.authenticateRequest(r, "")
-	account := "guest@svc.plus"
+	id, status, err := s.authenticateRequest(r, "")
+	if err != nil || id == nil {
+		if status == 0 {
+			status = http.StatusUnauthorized
+		}
+		http.Error(w, http.StatusText(status), status)
+		return
+	}
+	account := firstNonEmpty(id.Email, id.Name, id.UserID, "user@svc.plus")
 	isAdmin := false
-	var roles []string
-	if id != nil {
-		account = firstNonEmpty(id.Email, id.Name, id.UserID, "user@svc.plus")
-		roles = id.Roles
-		for _, role := range roles {
-			if strings.EqualFold(role, "admin") {
-				isAdmin = true
-				break
-			}
+	roles := id.Roles
+	for _, role := range roles {
+		if strings.EqualFold(role, "admin") {
+			isAdmin = true
+			break
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

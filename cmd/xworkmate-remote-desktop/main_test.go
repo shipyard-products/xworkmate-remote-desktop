@@ -586,12 +586,19 @@ func TestV1AuthCompatibilityAndDeviceAPIs(t *testing.T) {
 		t.Fatalf("expected account and isAdmin in auth/me, got %v", meResp)
 	}
 
-	// 8. Account devices endpoint
+	// 8. Account devices endpoint requires auth
+	accDevUnauth := httptest.NewRequest(http.MethodGet, "/api/v1/account/devices", nil)
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, accDevUnauth)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated account/devices, got %d", rr.Code)
+	}
 	accDevReq := httptest.NewRequest(http.MethodGet, "/api/v1/account/devices", nil)
+	accDevReq.Header.Set("Authorization", "Bearer test-secret-token-123456")
 	rr = httptest.NewRecorder()
 	mux.ServeHTTP(rr, accDevReq)
 	if rr.Code != http.StatusOK {
-		t.Fatalf("expected 200 for account/devices, got %d", rr.Code)
+		t.Fatalf("expected 200 for authenticated account/devices, got %d", rr.Code)
 	}
 
 	// 9. App hosts page
@@ -879,5 +886,89 @@ func TestControlWebSocketRoute(t *testing.T) {
 	}
 	if pong.ID == "" || pong.Timestamp <= 0 {
 		t.Fatalf("expected ID and Timestamp in pong")
+	}
+}
+
+func TestAuthStatusNeverLeaksStaticTokenAndProtectedRoutesRequireAuth(t *testing.T) {
+	const secretToken = "super-secret-static-xrd-token-9f8e7d6c"
+	srv := NewServer(Config{Token: secretToken})
+	mux := srv.setupRoutes()
+
+	for _, path := range []string{"/api/auth/status", "/api/v1/auth/status"} {
+		for _, tc := range []struct {
+			name string
+			auth string
+		}{
+			{"unauthenticated", ""},
+			{"authenticated_bearer", "Bearer " + secretToken},
+		} {
+			t.Run(path+"_"+tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				if tc.auth != "" {
+					req.Header.Set("Authorization", tc.auth)
+				}
+				rr := httptest.NewRecorder()
+				mux.ServeHTTP(rr, req)
+				if rr.Code != http.StatusOK {
+					t.Fatalf("%s (%s): expected 200, got %d", path, tc.name, rr.Code)
+				}
+				raw := rr.Body.String()
+				if strings.Contains(raw, secretToken) {
+					t.Fatalf("%s (%s): response body leaked configured static token", path, tc.name)
+				}
+				var payload map[string]any
+				if err := json.Unmarshal(rr.Body.Bytes(), &payload); err != nil {
+					t.Fatalf("%s (%s): invalid json: %v", path, tc.name, err)
+				}
+				if _, exists := payload["token"]; exists {
+					t.Fatalf("%s (%s): response must not include \"token\" key", path, tc.name)
+				}
+			})
+		}
+	}
+
+	protected := []string{
+		"/api/auth/me",
+		"/api/v1/auth/me",
+		"/api/account/devices",
+		"/api/v1/account/devices",
+	}
+	for _, path := range protected {
+		t.Run("protected_"+path, func(t *testing.T) {
+			// Unauthenticated -> 401
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rr := httptest.NewRecorder()
+			mux.ServeHTTP(rr, req)
+			if rr.Code != http.StatusUnauthorized {
+				t.Fatalf("%s without auth: expected 401, got %d", path, rr.Code)
+			}
+
+			// Invalid token -> 401
+			req = httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set("Authorization", "Bearer invalid-token")
+			rr = httptest.NewRecorder()
+			mux.ServeHTTP(rr, req)
+			if rr.Code != http.StatusUnauthorized {
+				t.Fatalf("%s with invalid token: expected 401, got %d", path, rr.Code)
+			}
+
+			// Valid Bearer -> 200
+			req = httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set("Authorization", "Bearer "+secretToken)
+			rr = httptest.NewRecorder()
+			mux.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("%s with valid bearer: expected 200, got %d", path, rr.Code)
+			}
+
+			// Valid xc_session cookie -> 200
+			req = httptest.NewRequest(http.MethodGet, path, nil)
+			req.AddCookie(&http.Cookie{Name: "xc_session", Value: secretToken})
+			rr = httptest.NewRecorder()
+			mux.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("%s with valid cookie: expected 200, got %d", path, rr.Code)
+			}
+		})
 	}
 }
