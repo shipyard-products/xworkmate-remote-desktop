@@ -1055,9 +1055,6 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		"accounts_enabled": s.cfg.AccountsURL != "",
 		"login_url":        s.cfg.LoginURL,
 	}
-	if s.cfg.Token != "" {
-		resp["token"] = s.cfg.Token
-	}
 
 	if s.cfg.Token == "" && s.cfg.AccountsURL == "" {
 		resp["authenticated"] = true
@@ -1345,8 +1342,8 @@ func (s *Server) setupRoutes() *http.ServeMux {
 	// Auth routes (supporting both /api/ and /api/v1/ prefixes)
 	mux.HandleFunc("/api/auth/status", s.handleAuthStatus)
 	mux.HandleFunc("/api/v1/auth/status", s.handleAuthStatus)
-	mux.HandleFunc("/api/auth/me", s.handleAuthMe)
-	mux.HandleFunc("/api/v1/auth/me", s.handleAuthMe)
+	mux.HandleFunc("/api/auth/me", s.authMiddleware(s.handleAuthMe))
+	mux.HandleFunc("/api/v1/auth/me", s.authMiddleware(s.handleAuthMe))
 	mux.HandleFunc("/api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("/api/v1/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("/api/auth/mfa/verify", s.handleAuthLogin)
@@ -1357,8 +1354,8 @@ func (s *Server) setupRoutes() *http.ServeMux {
 	mux.HandleFunc("/api/v1/auth/refresh", s.authMiddleware(s.handleAuthRefresh))
 	mux.HandleFunc("/api/auth/oauth/providers", s.handleOAuthProviders)
 	mux.HandleFunc("/api/v1/auth/oauth/providers", s.handleOAuthProviders)
-	mux.HandleFunc("/api/account/devices", s.handleAccountDevices)
-	mux.HandleFunc("/api/v1/account/devices", s.handleAccountDevices)
+	mux.HandleFunc("/api/account/devices", s.authMiddleware(s.handleAccountDevices))
+	mux.HandleFunc("/api/v1/account/devices", s.authMiddleware(s.handleAccountDevices))
 
 	// WebSocket Control Gateway for DSH Remote
 	controlHandler := s.controlGw.Handler()
