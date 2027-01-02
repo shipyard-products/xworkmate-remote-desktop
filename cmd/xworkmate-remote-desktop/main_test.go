@@ -972,3 +972,339 @@ func TestAuthStatusNeverLeaksStaticTokenAndProtectedRoutesRequireAuth(t *testing
 		})
 	}
 }
+
+func TestQRLoginProxyAndRedeem(t *testing.T) {
+	txID := strings.Repeat("a", 64)
+	pollSecret := strings.Repeat("b", 64)
+	var redeemState atomic.Int32
+
+	mockAccounts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/qr/tx":
+			var req struct {
+				ClientID     string `json:"clientId"`
+				ClientOrigin string `json:"clientOrigin"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("failed to decode create body: %v", err)
+			}
+			if req.ClientID != "xworkmate-remote-desktop" || req.ClientOrigin != "https://xworkmate-remote-desktop.svc.plus" {
+				t.Errorf("unexpected client info: %+v", req)
+			}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"txId":        txID,
+				"qrUrl":       "https://accounts.svc.plus/app/qr-auth?tx=" + txID,
+				"confirmCode": "482913",
+				"pollSecret":  pollSecret,
+				"expiresAt":   time.Now().Add(90 * time.Second).UTC().Format(time.RFC3339),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/auth/qr/tx/"+txID+"/redeem":
+			var req struct {
+				PollSecret string `json:"pollSecret"`
+				ClientID   string `json:"clientId"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("failed to decode redeem body: %v", err)
+			}
+			if req.PollSecret != pollSecret || req.ClientID != "xworkmate-remote-desktop" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_poll_secret"})
+				return
+			}
+			state := redeemState.Load()
+			if state == 0 {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "qr_tx_not_approved", "status": "pending"})
+				return
+			}
+			if state == 2 {
+				w.WriteHeader(http.StatusGone)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "qr_tx_expired"})
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":      "qr-session-token-123",
+				"expiresAt":  time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				"expires_in": 3600,
+				"user": map[string]any{
+					"id":    "u-qr",
+					"email": "operator@svc.plus",
+					"role":  "operator",
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockAccounts.Close()
+
+	srv := NewServer(Config{
+		AccountsURL:  mockAccounts.URL,
+		AllowedRoles: []string{"operator", "admin"},
+	})
+	mux := srv.setupRoutes()
+
+	// 1. Create QR transaction: pollSecret must stay in HttpOnly cookie, never JSON body.
+	createReq := httptest.NewRequest(http.MethodPost, "https://xworkmate-remote-desktop.svc.plus/api/auth/qr/tx", nil)
+	createReq.Header.Set("Origin", "https://xworkmate-remote-desktop.svc.plus")
+	createReq.Header.Set("X-Forwarded-Proto", "https")
+	createRR := httptest.NewRecorder()
+	mux.ServeHTTP(createRR, createReq)
+	if createRR.Code != http.StatusCreated {
+		t.Fatalf("expected 201, got %d (%s)", createRR.Code, createRR.Body.String())
+	}
+	var createResp map[string]any
+	if err := json.Unmarshal(createRR.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("invalid create JSON: %v", err)
+	}
+	if _, leaked := createResp["pollSecret"]; leaked {
+		t.Fatalf("pollSecret must never be returned to browser JS: %v", createResp)
+	}
+	var qrCookie *http.Cookie
+	for _, c := range createRR.Result().Cookies() {
+		if c.Name == qrTxCookieName {
+			qrCookie = c
+		}
+	}
+	if qrCookie == nil || !qrCookie.HttpOnly || !qrCookie.Secure || qrCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly Secure SameSite=Lax xc_qr_tx cookie, got %+v", qrCookie)
+	}
+
+	// 2. Pending redeem keeps xc_qr_tx cookie.
+	redeemReq := httptest.NewRequest(http.MethodPost, "https://xworkmate-remote-desktop.svc.plus/api/auth/qr/tx/"+txID+"/redeem", nil)
+	redeemReq.Header.Set("Origin", "https://xworkmate-remote-desktop.svc.plus")
+	redeemReq.Header.Set("X-Forwarded-Proto", "https")
+	redeemReq.AddCookie(qrCookie)
+	redeemRR := httptest.NewRecorder()
+	mux.ServeHTTP(redeemRR, redeemReq)
+	if redeemRR.Code != http.StatusConflict {
+		t.Fatalf("expected 409 pending, got %d (%s)", redeemRR.Code, redeemRR.Body.String())
+	}
+	if len(redeemRR.Result().Cookies()) != 0 {
+		t.Fatalf("expected pending redeem to keep cookie untouched, got %+v", redeemRR.Result().Cookies())
+	}
+
+	// 3. Approved redeem sets xc_session HttpOnly Secure SameSite=Lax, clears xc_qr_tx, does not leak token in JSON.
+	redeemState.Store(1)
+	okReq := httptest.NewRequest(http.MethodPost, "https://xworkmate-remote-desktop.svc.plus/api/auth/qr/tx/"+txID+"/redeem", nil)
+	okReq.Header.Set("Origin", "https://xworkmate-remote-desktop.svc.plus")
+	okReq.Header.Set("X-Forwarded-Proto", "https")
+	okReq.AddCookie(qrCookie)
+	okRR := httptest.NewRecorder()
+	mux.ServeHTTP(okRR, okReq)
+	if okRR.Code != http.StatusOK {
+		t.Fatalf("expected 200 on approved redeem, got %d (%s)", okRR.Code, okRR.Body.String())
+	}
+	var okBody map[string]any
+	if err := json.Unmarshal(okRR.Body.Bytes(), &okBody); err != nil {
+		t.Fatalf("invalid redeem JSON: %v", err)
+	}
+	if _, leaked := okBody["token"]; leaked {
+		t.Fatalf("session token must not be echoed in QR redeem JSON")
+	}
+	var sessCookie, clearedQr *http.Cookie
+	for _, c := range okRR.Result().Cookies() {
+		switch c.Name {
+		case sessionCookieName:
+			sessCookie = c
+		case qrTxCookieName:
+			clearedQr = c
+		}
+	}
+	if sessCookie == nil || sessCookie.Value != "qr-session-token-123" || !sessCookie.HttpOnly || !sessCookie.Secure || sessCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("unexpected xc_session cookie: %+v", sessCookie)
+	}
+	if clearedQr == nil || clearedQr.MaxAge >= 0 {
+		t.Fatalf("expected cleared xc_qr_tx cookie, got %+v", clearedQr)
+	}
+
+	// 4. Expired redeem clears xc_qr_tx cookie.
+	redeemState.Store(2)
+	expReq := httptest.NewRequest(http.MethodPost, "https://xworkmate-remote-desktop.svc.plus/api/auth/qr/tx/"+txID+"/redeem", nil)
+	expReq.Header.Set("Origin", "https://xworkmate-remote-desktop.svc.plus")
+	expReq.Header.Set("X-Forwarded-Proto", "https")
+	expReq.AddCookie(qrCookie)
+	expRR := httptest.NewRecorder()
+	mux.ServeHTTP(expRR, expReq)
+	if expRR.Code != http.StatusGone {
+		t.Fatalf("expected 410 expired, got %d", expRR.Code)
+	}
+	var expCleared *http.Cookie
+	for _, c := range expRR.Result().Cookies() {
+		if c.Name == qrTxCookieName {
+			expCleared = c
+		}
+	}
+	if expCleared == nil || expCleared.MaxAge >= 0 {
+		t.Fatalf("expected cleared xc_qr_tx cookie on expiration, got %+v", expCleared)
+	}
+}
+
+func TestAuthHandoffHandler(t *testing.T) {
+	validCode := strings.Repeat("c", 64)
+	usedCode := strings.Repeat("d", 64)
+	evilReturnCode := strings.Repeat("e", 64)
+	forbiddenCode := strings.Repeat("f", 64)
+	var redeemed atomic.Bool
+
+	mockAccounts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/internal/portal/handoff/redeem" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("X-Service-Token") != "svc-secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "unauthorized"})
+			return
+		}
+		var req struct {
+			HandoffCode  string `json:"handoffCode"`
+			TargetOrigin string `json:"targetOrigin"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.HandoffCode {
+		case validCode:
+			if !redeemed.CompareAndSwap(false, true) {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_handoff_code"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"valid":        true,
+				"targetOrigin": req.TargetOrigin,
+				"returnPath":   "/app/hosts",
+				"sessionToken": "handoff-sess-tok",
+				"expires_in":   3600,
+				"user": map[string]any{
+					"id":    "u-1",
+					"email": "ops@svc.plus",
+					"role":  "operator",
+				},
+			})
+		case usedCode:
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_handoff_code"})
+		case evilReturnCode:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"valid":        true,
+				"targetOrigin": req.TargetOrigin,
+				"returnPath":   "https://evil.example/steal",
+				"sessionToken": "handoff-safe-tok",
+				"expires_in":   3600,
+				"user": map[string]any{
+					"id":    "u-2",
+					"email": "ops@svc.plus",
+					"role":  "operator",
+				},
+			})
+		case forbiddenCode:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"valid":        true,
+				"targetOrigin": req.TargetOrigin,
+				"returnPath":   "/app/hosts",
+				"sessionToken": "handoff-denied-tok",
+				"expires_in":   3600,
+				"user": map[string]any{
+					"id":    "u-3",
+					"email": "viewer@svc.plus",
+					"role":  "viewer",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer mockAccounts.Close()
+
+	srv := NewServer(Config{
+		AccountsURL:          mockAccounts.URL,
+		InternalServiceToken: "svc-secret",
+		AllowedRoles:         []string{"operator", "admin"},
+	})
+	mux := srv.setupRoutes()
+
+	// 1. Valid handoff redirects to /app/hosts and sets HttpOnly; Secure; SameSite=Lax xc_session.
+	req := httptest.NewRequest(http.MethodGet, "https://xworkmate-remote-desktop.svc.plus/auth/handoff?code="+validCode, nil)
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req)
+	if rr.Code != http.StatusFound {
+		t.Fatalf("expected 302, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if loc := rr.Header().Get("Location"); loc != "/app/hosts" {
+		t.Fatalf("expected redirect to /app/hosts, got %q", loc)
+	}
+	if rr.Header().Get("Cache-Control") != "no-store" || rr.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing security headers: cache=%q referrer=%q", rr.Header().Get("Cache-Control"), rr.Header().Get("Referrer-Policy"))
+	}
+	var sessCookie *http.Cookie
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil || sessCookie.Value != "handoff-sess-tok" || !sessCookie.HttpOnly || !sessCookie.Secure || sessCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly Secure SameSite=Lax xc_session cookie, got %+v", sessCookie)
+	}
+
+	// 2. Reused code returns 401 and sets no cookie.
+	reuseReq := httptest.NewRequest(http.MethodGet, "https://xworkmate-remote-desktop.svc.plus/auth/handoff?code="+validCode, nil)
+	reuseRR := httptest.NewRecorder()
+	mux.ServeHTTP(reuseRR, reuseReq)
+	if reuseRR.Code != http.StatusUnauthorized || len(reuseRR.Result().Cookies()) != 0 {
+		t.Fatalf("expected 401 with no cookies on replay, got %d cookies=%+v", reuseRR.Code, reuseRR.Result().Cookies())
+	}
+
+	// 3. Invalid code returns 401.
+	badReq := httptest.NewRequest(http.MethodGet, "https://xworkmate-remote-desktop.svc.plus/auth/handoff?code="+usedCode, nil)
+	badRR := httptest.NewRecorder()
+	mux.ServeHTTP(badRR, badReq)
+	if badRR.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for invalid code, got %d", badRR.Code)
+	}
+
+	// 4. Open redirect returnPath falls back to /app/hosts.
+	evilReq := httptest.NewRequest(http.MethodGet, "https://xworkmate-remote-desktop.svc.plus/auth/handoff?code="+evilReturnCode, nil)
+	evilRR := httptest.NewRecorder()
+	mux.ServeHTTP(evilRR, evilReq)
+	if evilRR.Code != http.StatusFound || evilRR.Header().Get("Location") != "/app/hosts" {
+		t.Fatalf("expected open redirect sanitized to /app/hosts, got %d loc=%q", evilRR.Code, evilRR.Header().Get("Location"))
+	}
+
+	// 5. Disallowed role returns 403 and does not set cookie.
+	denyReq := httptest.NewRequest(http.MethodGet, "https://xworkmate-remote-desktop.svc.plus/auth/handoff?code="+forbiddenCode, nil)
+	denyRR := httptest.NewRecorder()
+	mux.ServeHTTP(denyRR, denyReq)
+	if denyRR.Code != http.StatusForbidden || len(denyRR.Result().Cookies()) != 0 {
+		t.Fatalf("expected 403 without cookie for disallowed role, got %d cookies=%+v", denyRR.Code, denyRR.Result().Cookies())
+	}
+
+	// 6. Missing internal service token fails closed with 503.
+	unconfigured := NewServer(Config{AccountsURL: mockAccounts.URL})
+	unconfRR := httptest.NewRecorder()
+	unconfigured.setupRoutes().ServeHTTP(unconfRR, httptest.NewRequest(http.MethodGet, "/auth/handoff?code="+validCode, nil))
+	if unconfRR.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when internal token missing, got %d", unconfRR.Code)
+	}
+}
+
+func TestSanitizeRelativeReturnPath(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"/app/hosts", "/app/hosts"},
+		{"/app/hosts?view=grid", "/app/hosts?view=grid"},
+		{"https://evil.example/phish", "/app/hosts"},
+		{"//evil.example/phish", "/app/hosts"},
+		{"/\\evil.example", "/app/hosts"},
+		{"javascript:alert(1)", "/app/hosts"},
+		{"", "/app/hosts"},
+	}
+	for _, tc := range cases {
+		if got := sanitizeRelativeReturnPath(tc.in, "/app/hosts"); got != tc.want {
+			t.Errorf("sanitizeRelativeReturnPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
