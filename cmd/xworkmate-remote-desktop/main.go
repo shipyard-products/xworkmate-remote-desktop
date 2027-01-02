@@ -45,9 +45,12 @@ type Config struct {
 	ListenAddr    string
 	Display       string
 	TokenFile     string
-	Token         string
-	AccountsURL   string
-	LoginURL      string
+	Token                string
+	AccountsURL          string
+	InternalServiceToken string
+	ClientID             string
+	ClientOrigin         string
+	LoginURL             string
 	AllowedEmails []string
 	AllowedRoles  []string
 	AuthCacheTTL  time.Duration
@@ -156,6 +159,9 @@ func parseFlagsAndEnv(args []string) (Config, bool, error) {
 		tokenFileFlag     = fs.String("token-file", getEnv("XRD_TOKEN_FILE", ""), "Path to token file")
 		tokenFlag         = fs.String("token", getEnv("XRD_TOKEN", ""), "Bearer token for API access")
 		accountsURLFlag   = fs.String("accounts-url", getEnv("XRD_ACCOUNTS_URL", ""), "Base URL of accounts.svc.plus for SSO/session introspection")
+		internalTokenFlag = fs.String("internal-service-token", getEnv("XRD_INTERNAL_SERVICE_TOKEN", ""), "Internal service token for server-to-server portal handoff redeem")
+		clientIDFlag      = fs.String("client-id", getEnv("XRD_CLIENT_ID", ""), "Accounts QR/handoff clientId (e.g. xworkmate-remote-desktop or xworkmate-cloud)")
+		clientOriginFlag  = fs.String("client-origin", getEnv("XRD_CLIENT_ORIGIN", ""), "Allowlisted HTTPS origin for QR/handoff flows")
 		loginURLFlag      = fs.String("login-url", getEnv("XRD_LOGIN_URL", ""), "Web login URL for browser SSO redirect")
 		allowedEmailsFlag = fs.String("allowed-emails", getEnv("XRD_ALLOWED_EMAILS", ""), "Comma-separated allowed account emails")
 		allowedRolesFlag  = fs.String("allowed-roles", getEnv("XRD_ALLOWED_ROLES", ""), "Comma-separated allowed account roles")
@@ -204,8 +210,11 @@ func parseFlagsAndEnv(args []string) (Config, bool, error) {
 		Display:       *displayFlag,
 		TokenFile:     *tokenFileFlag,
 		Token:         *tokenFlag,
-		AccountsURL:   strings.TrimRight(strings.TrimSpace(*accountsURLFlag), "/"),
-		LoginURL:      strings.TrimSpace(*loginURLFlag),
+		AccountsURL:          strings.TrimRight(strings.TrimSpace(*accountsURLFlag), "/"),
+		InternalServiceToken: strings.TrimSpace(*internalTokenFlag),
+		ClientID:             strings.TrimSpace(*clientIDFlag),
+		ClientOrigin:         strings.TrimRight(strings.TrimSpace(*clientOriginFlag), "/"),
+		LoginURL:             strings.TrimSpace(*loginURLFlag),
 		AllowedEmails: parseCSV(*allowedEmailsFlag, true),
 		AllowedRoles:  parseCSV(*allowedRolesFlag, true),
 		AuthCacheTTL:  *authCacheTTLFlag,
@@ -1337,6 +1346,7 @@ func (s *Server) setupRoutes() *http.ServeMux {
 	mux.HandleFunc("/app/hosts", s.handleIndex)
 	mux.HandleFunc("/app/hosts/", s.handleIndex)
 	mux.HandleFunc("/app/", s.handleIndex)
+	mux.HandleFunc("/auth/handoff", s.handleAuthHandoff)
 	mux.HandleFunc("/", s.handleIndex)
 
 	// Auth routes (supporting both /api/ and /api/v1/ prefixes)
@@ -1348,6 +1358,10 @@ func (s *Server) setupRoutes() *http.ServeMux {
 	mux.HandleFunc("/api/v1/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("/api/auth/mfa/verify", s.handleAuthLogin)
 	mux.HandleFunc("/api/v1/auth/mfa/verify", s.handleAuthLogin)
+	mux.HandleFunc("/api/auth/qr/tx", s.handleQRCreate)
+	mux.HandleFunc("/api/v1/auth/qr/tx", s.handleQRCreate)
+	mux.HandleFunc("/api/auth/qr/tx/", s.handleQRRedeem)
+	mux.HandleFunc("/api/v1/auth/qr/tx/", s.handleQRRedeem)
 	mux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("/api/v1/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("/api/auth/refresh", s.authMiddleware(s.handleAuthRefresh))

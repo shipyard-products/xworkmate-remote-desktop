@@ -227,6 +227,65 @@
     .dialog-actions button[type="submit"] {
       min-height: 40px;
     }
+    .login-mode-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 999px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      margin-bottom: 12px;
+    }
+    .login-mode-tab {
+      background: transparent;
+      color: #94a3b8;
+      border-radius: 999px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      justify-content: center;
+    }
+    .login-mode-tab:hover { background: rgba(148, 163, 184, 0.12); color: #e2e8f0; }
+    .login-mode-tab[aria-selected="true"] {
+      background: #2563eb;
+      color: #ffffff;
+    }
+    #login-qr-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 14px;
+      border-radius: 10px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      text-align: center;
+    }
+    .qr-code-display {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: 0.2em;
+      color: #60a5fa;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #0f172a;
+      border: 1px solid rgba(96, 165, 250, 0.35);
+    }
+    .qr-url-box {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px;
+      color: #cbd5e1;
+      background: #0f172a;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      padding: 8px;
+      word-break: break-all;
+    }
+    .qr-meta {
+      font-size: 12px;
+      color: #94a3b8;
+    }
 
     #container {
       position: absolute;
@@ -283,6 +342,24 @@
   <button id="toggle-toolbar-btn" type="button">▲ Hide Bar</button>
 
   <dialog id="login-dialog" aria-labelledby="login-dialog-title">
+    <div class="login-mode-tabs" role="tablist" aria-label="Sign-in method">
+      <button id="login-tab-password" type="button" role="tab" class="login-mode-tab" aria-selected="true" aria-controls="login-form">Password</button>
+      <button id="login-tab-qr" type="button" role="tab" class="login-mode-tab" aria-selected="false" aria-controls="login-qr-panel">Scan QR</button>
+    </div>
+
+    <div id="login-qr-panel" role="tabpanel" aria-labelledby="login-tab-qr" hidden>
+      <h2 style="font-size: 16px; font-weight: 600; color: #f8fafc;">Approve on XWorkmate Mobile</h2>
+      <p class="login-subtitle">Open the authorization link in XWorkmate Mobile and confirm the 6-digit matching code below.</p>
+      <div id="qr-confirm-code" class="qr-code-display">--- ---</div>
+      <div id="qr-url-box" class="qr-url-box">Generating authorization transaction...</div>
+      <div id="qr-status" class="qr-meta" role="status" aria-live="polite">Initializing...</div>
+      <div class="dialog-actions" style="justify-content: center;">
+        <a id="qr-open-link" class="btn" href="#" target="_blank" rel="noopener" hidden>Open in Mobile</a>
+        <button id="qr-refresh-btn" type="button" class="secondary">Refresh</button>
+        <button id="qr-cancel-btn" type="button" class="secondary">Cancel</button>
+      </div>
+    </div>
+
     <form id="login-form" method="post" action="/api/auth/login">
       <h2 id="login-dialog-title">Sign in with Accounts</h2>
       <p class="login-subtitle">Sign in using your svc.plus account or open Console SSO in another tab.</p>
@@ -414,6 +491,18 @@
     const loginSubmitBtn = document.getElementById("login-submit-btn");
     const loginCancelBtn = document.getElementById("login-cancel-btn");
     const dialogSsoLink = document.getElementById("dialog-sso-link");
+    const loginTabPassword = document.getElementById("login-tab-password");
+    const loginTabQr = document.getElementById("login-tab-qr");
+    const loginQrPanel = document.getElementById("login-qr-panel");
+    const qrConfirmCode = document.getElementById("qr-confirm-code");
+    const qrUrlBox = document.getElementById("qr-url-box");
+    const qrStatusEl = document.getElementById("qr-status");
+    const qrOpenLink = document.getElementById("qr-open-link");
+    const qrRefreshBtn = document.getElementById("qr-refresh-btn");
+    const qrCancelBtn = document.getElementById("qr-cancel-btn");
+    let qrPollTimer = null;
+    let qrCountdownTimer = null;
+    let qrGeneration = 0;
 
     // Load token from URL hash (preferred for security: never sent to server logs),
     // URL query param, localStorage, or sessionStorage
@@ -828,8 +917,115 @@
       loginError.hidden = false;
     }
 
+    function stopQrTimers() {
+      if (qrPollTimer) {
+        clearInterval(qrPollTimer);
+        qrPollTimer = null;
+      }
+      if (qrCountdownTimer) {
+        clearInterval(qrCountdownTimer);
+        qrCountdownTimer = null;
+      }
+    }
+
+    function setLoginMode(mode) {
+      const isQr = mode === "qr";
+      loginTabPassword.setAttribute("aria-selected", isQr ? "false" : "true");
+      loginTabQr.setAttribute("aria-selected", isQr ? "true" : "false");
+      loginForm.hidden = isQr;
+      loginQrPanel.hidden = !isQr;
+      if (isQr) {
+        startQrTransaction();
+      } else {
+        qrGeneration++;
+        stopQrTimers();
+      }
+    }
+
+    async function startQrTransaction() {
+      const gen = ++qrGeneration;
+      stopQrTimers();
+      qrConfirmCode.textContent = "--- ---";
+      qrUrlBox.textContent = "Generating authorization transaction...";
+      qrStatusEl.textContent = "Initializing...";
+      qrOpenLink.hidden = true;
+      qrOpenLink.removeAttribute("href");
+
+      try {
+        const resp = await fetch("/api/auth/qr/tx", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Accept": "application/json" }
+        });
+        if (gen !== qrGeneration) return;
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.txId || !data.qrUrl || !data.confirmCode || !data.expiresAt) {
+          qrStatusEl.textContent = data.message || data.error || "QR sign-in unavailable. Click Refresh to retry.";
+          return;
+        }
+        const code = String(data.confirmCode);
+        qrConfirmCode.textContent = code.length === 6 ? (code.slice(0, 3) + " " + code.slice(3)) : code;
+        qrUrlBox.textContent = data.qrUrl;
+        qrOpenLink.href = data.qrUrl;
+        qrOpenLink.hidden = false;
+
+        const expiresMs = new Date(data.expiresAt).getTime();
+        const updateCountdown = () => {
+          if (gen !== qrGeneration) return;
+          const secs = Math.max(0, Math.ceil((expiresMs - Date.now()) / 1000));
+          if (secs <= 0) {
+            stopQrTimers();
+            qrStatusEl.textContent = "QR transaction expired. Click Refresh to retry.";
+            return;
+          }
+          qrStatusEl.textContent = "Waiting for mobile approval... (" + secs + "s)";
+        };
+        updateCountdown();
+        qrCountdownTimer = setInterval(updateCountdown, 1000);
+        qrPollTimer = setInterval(async () => {
+          if (gen !== qrGeneration) return;
+          if (Date.now() >= expiresMs) {
+            stopQrTimers();
+            qrStatusEl.textContent = "QR transaction expired. Click Refresh to retry.";
+            return;
+          }
+          try {
+            const redeemResp = await fetch("/api/auth/qr/tx/" + encodeURIComponent(data.txId) + "/redeem", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: { "Accept": "application/json" }
+            });
+            if (gen !== qrGeneration) return;
+            if (redeemResp.ok) {
+              stopQrTimers();
+              qrStatusEl.textContent = "Approved! Signing in...";
+              if (typeof loginDialog.close === "function") {
+                loginDialog.close();
+              } else {
+                loginDialog.removeAttribute("open");
+              }
+              await refreshAuthStatus();
+              return;
+            }
+            const errData = await redeemResp.json().catch(() => ({}));
+            if (redeemResp.status === 409 && errData.error === "qr_tx_not_approved" && errData.status === "pending") {
+              return;
+            }
+            stopQrTimers();
+            qrStatusEl.textContent = errData.error === "qr_tx_rejected"
+              ? "Sign-in request was rejected on mobile."
+              : (errData.error === "qr_tx_expired" ? "QR transaction expired. Click Refresh to retry." : (errData.message || "QR sign-in failed."));
+          } catch (e) {}
+        }, 2000);
+      } catch (err) {
+        if (gen !== qrGeneration) return;
+        qrStatusEl.textContent = "Network error: " + err.message;
+      }
+    }
+
     openLoginBtn.addEventListener("click", () => {
       resetLoginDialog();
+      setLoginMode("password");
       if (typeof loginDialog.showModal === "function") {
         loginDialog.showModal();
       } else {
@@ -838,7 +1034,22 @@
       loginEmail.focus();
     });
 
+    loginTabPassword.addEventListener("click", () => setLoginMode("password"));
+    loginTabQr.addEventListener("click", () => setLoginMode("qr"));
+    qrRefreshBtn.addEventListener("click", () => startQrTransaction());
+    qrCancelBtn.addEventListener("click", () => {
+      qrGeneration++;
+      stopQrTimers();
+      if (typeof loginDialog.close === "function") {
+        loginDialog.close();
+      } else {
+        loginDialog.removeAttribute("open");
+      }
+    });
+
     loginCancelBtn.addEventListener("click", () => {
+      qrGeneration++;
+      stopQrTimers();
       if (typeof loginDialog.close === "function") {
         loginDialog.close();
       } else {
